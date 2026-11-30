@@ -10,8 +10,10 @@ setup(
     packages=find_packages(where="src"),
     package_dir={"": "src"},
     python_requires=">=3.9",
+    extras_require={"static": ["model2vec"], "faiss": ["faiss-cpu"], "parquet": ["pyarrow"]},
     install_requires=[
         "numpy",
+        "scipy",
         "scikit-learn",
         "sentence-transformers",
         "torch",

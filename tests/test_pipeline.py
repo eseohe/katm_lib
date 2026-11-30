@@ -794,7 +794,7 @@ def test_katm_contextual_anchor_embedding_end_to_end():
     assert len(model.topics_) > 0
 
 
-# ── keybert_candidate_pos_filter / content_pos_filter ────────────────────
+# ── keyphrase_pos_filter / content_pos_filter ────────────────────
 
 
 def test_build_noun_final_vocab_restricts_to_noun_final_ngrams():
@@ -811,7 +811,7 @@ def test_build_noun_final_vocab_restricts_to_noun_final_ngrams():
     assert "escaped" not in vocab
 
 
-def test_katm_keybert_candidate_pos_filter_end_to_end():
+def test_katm_keyphrase_pos_filter_end_to_end():
     model = KATM(
         n_topics=N_TOPICS,
         n_keyphrases=N_KEYPHRASES,
@@ -820,7 +820,8 @@ def test_katm_keybert_candidate_pos_filter_end_to_end():
         min_anchor_df=1,
         max_anchor_df_ratio=1.0,
         anchor_dedup_threshold=None,
-        keybert_candidate_pos_filter=True,
+        keyphrase_pos_filter=True,
+        keyphrase_pos=["nouns"],
     )
     model.fit(CORPUS)
 
@@ -828,29 +829,30 @@ def test_katm_keybert_candidate_pos_filter_end_to_end():
     assert len(model.topics_) > 0
 
 
-def test_extract_global_keyphrases_candidate_pos_filter():
+def test_extract_global_keyphrases_keyphrase_pos_filter():
     embedder = SentenceEmbedder()
     keyphrases = extract_global_keyphrases(
         CORPUS, embedder, keybert_ngram_range=(1, 2), language="english",
         min_anchor_df=1, max_anchor_df_ratio=1.0, n_keyphrases_total=15,
-        candidate_pos_filter=True,
+        keyphrase_pos_filter=True,
     )
     assert isinstance(keyphrases, list)
     assert len(keyphrases) > 0
 
 
-def test_extract_content_words_spacy_paper_restricted():
+def test_extract_content_words_spacy_pos():
     default_words = extract_content_words(CORPUS, min_df=1, method="spacy")
     restricted_words = extract_content_words(
-        CORPUS, min_df=1, method="spacy", pos_filter="paper_restricted",
+        CORPUS, min_df=1, method="spacy", pos=["nouns", "adjectives"],
     )
 
     assert isinstance(restricted_words, list)
     assert len(restricted_words) > 0
-    # paper_restricted (nouns/adjectives/finite verbs only) must not be a
-    # superset of the broader default (which also allows ADV and non-finite
-    # verb forms) - it's expected to be a different, typically smaller set.
-    assert set(restricted_words) != set(default_words)
+    # nouns/adjectives only is smaller than the broad default (which also allows verbs, adverbs and
+    # proper nouns). Not a strict subset: each lemma is shown by its most frequent *passing* surface
+    # form, which can differ once verbs are excluded (e.g. 'discuss' vs 'discussed').
+    assert len(restricted_words) < len(default_words)
+    assert len(set(restricted_words) - set(default_words)) <= 0.05 * len(restricted_words)
 
 
 def test_katm_content_pos_filter_end_to_end():
@@ -863,7 +865,7 @@ def test_katm_content_pos_filter_end_to_end():
         max_anchor_df_ratio=1.0,
         anchor_dedup_threshold=None,
         content_words_method="spacy",
-        content_pos_filter="paper_restricted",
+        content_pos=["nouns", "adjectives"],
     )
     model.fit(CORPUS)
 

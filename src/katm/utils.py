@@ -172,47 +172,32 @@ def _ends_in_abstract_suffix(word: str) -> bool:
     return any(w.endswith(suf) and len(w) > len(suf) + 2 for suf in _GERMAN_ABSTRACT_SUFFIXES)
 
 
-_NOUN_FINAL_NLP: dict = {}
+def build_pos_vocab(documents, language: str, ngram_range: tuple, pos=("NOUN", "PROPN"),
+                    exclude_abstract_suffixes: bool = False) -> set:
+    """Shared keyphrase-candidate vocabulary for ``keyphrase_pos_filter=True``:
+    the n-grams whose head (last token) has a part of speech in ``pos``, with
+    stop-word, punctuation and non-alphabetic tokens excluded from any span.
 
+    ``pos`` is anything :func:`katm.pos_filter.resolve_pos` accepts (spaCy universal
+    POS tags or aliases such as ``"nouns"``, ``["nouns", "adjectives"]``). One
+    implementation serves keyphrase_scope="per_document", "global" and "flake" and
+    streaming (see global_keyphrases.py, keyphrase_extractor.py, streaming.py and
+    katm.flake.common), so the filter means the same everywhere. The pipeline is
+    chosen by ``language`` (english/german/french).
 
-def build_noun_final_vocab(documents, language: str, ngram_range: tuple,
-                            exclude_abstract_suffixes: bool = False) -> set:
-    """Shared candidate-restriction vocabulary: n-grams that are right-headed
-    noun phrases (last token NOUN/PROPN), stopword/punct/non-alpha tokens
-    excluded from any span. This is the exact mechanism keyphrase_extractor
-    .KeyphraseExtractor._noun_final_candidate_vectorizer uses for
-    keyphrase_scope="per_document" (see that method's docstring for the
-    full diagnosis/motivation - grammatical/register-class topics like "all
-    speech verbs" instead of subject-matter ones). Factored out here so
-    keyphrase_scope="global" (global_keyphrases.py) can apply the identical
-    restriction to its own corpus-wide candidate vectorizer, tested opt-in
-    via KATM's existing keybert_candidate_pos_filter parameter (see
-    topic_model.py's fit(), "global" branch) - one shared implementation,
-    not two driftable copies, matching this module's existing convention
-    (see global_keyphrases.py's own docstring on the same point).
+    exclude_abstract_suffixes: False (default). If True (German only), additionally
+    drops any span whose head ends in a productive abstract-nominalization suffix
+    (-ung/-heit/-keit/-nis/-schaft/-tum); experimental, no-op for other languages.
 
-    exclude_abstract_suffixes: False (default, unchanged behavior). If
-    True, additionally drops any span whose head (last token) ends in a
-    German abstract-nominalization suffix (see _GERMAN_ABSTRACT_SUFFIXES) -
-    experimental, testing whether German's especially productive abstract-
-    noun morphology (see project notes: German keyphrase candidates skew
-    more toward abstract emotion/cognition nouns than English's, even on
-    matched "weak" novels) is itself a lever on top of the plain noun-final
-    restriction. No-op for language != "german" regardless of this flag
-    (the suffix list is German-specific).
-
-    Returns a set of lowercased, space-joined n-gram strings. Empty set if
-    spaCy finds nothing (caller should fall back to an unrestricted
-    vectorizer, not silently produce zero candidates).
+    Returns a set of lowercased, space-joined n-gram strings. Empty set if spaCy
+    finds nothing (caller should fall back to an unrestricted vectorizer, not
+    silently produce zero candidates).
     """
-    import spacy
-
-    model_name = _SPACY_MODEL.get(language, language)
-    nlp = _NOUN_FINAL_NLP.get(model_name)
-    if nlp is None:   # cached: streaming calls this once per batch of documents
-        nlp = _NOUN_FINAL_NLP[model_name] = spacy.load(model_name, disable=["ner", "parser"])
-    # see _extract_content_words_spacy's identical fix: parser/ner already
-    # disabled, so raising the default 1_000_000-char cap is safe and
+    from .pos_filter import load_spacy, resolve_language, resolve_pos
+    language = resolve_language(language)
+    allowed = resolve_pos(pos, "keyphrase_pos")
+    nlp = load_spacy(language, ("ner", "parser"))   # cached: streaming calls this once per batch
+    # parser/ner are disabled, so raising the default 1_000_000-char cap is safe and
     # necessary for full-length documents (e.g. full novels).
     longest = max((len(d) for d in documents), default=0)
     if longest >= nlp.max_length:
@@ -231,7 +216,7 @@ def build_noun_final_vocab(documents, language: str, ngram_range: tuple,
                     break
                 span = tokens[i:j]
                 last = span[-1]
-                if last.pos_ not in ("NOUN", "PROPN"):
+                if last.pos_ not in allowed:
                     continue
                 if any(t.is_stop or t.is_punct or not t.is_alpha for t in span):
                     continue
@@ -239,6 +224,12 @@ def build_noun_final_vocab(documents, language: str, ngram_range: tuple,
                     continue
                 vocab.add(" ".join(t.text.lower() for t in span))
     return vocab
+
+
+def build_noun_final_vocab(documents, language: str, ngram_range: tuple,
+                           exclude_abstract_suffixes: bool = False) -> set:
+    """Noun-final candidates (head NOUN/PROPN): ``build_pos_vocab`` with its default POS set."""
+    return build_pos_vocab(documents, language, ngram_range, ("NOUN", "PROPN"), exclude_abstract_suffixes)
 
 
 def clean_text(text: str) -> str:
@@ -313,71 +304,9 @@ def build_vocabulary(texts: List[str], min_df: int = 3) -> Set[str]:
     return {word for word, count in word_counts.items() if count >= min_df}
 
 
-# Uglanova & Gius 2020 ("The Order of Things", CHR 2020) found that
-# restricting a literary corpus's vocabulary to NN/ADJA/ADJD/VVFIN (nouns,
-# attributive adjectives, predicative/adverbial adjectives, finite full
-# verbs) - i.e. content words with grammatical number/person/tense stripped
-# of non-finite verb forms, adverbs, and proper nouns - gave their cleanest,
-# most linearly coherence-vs-topic-count models on German literary prose.
-# German spaCy is trained directly on the STTS tagset, so token.tag_ IS
-# these labels verbatim - no approximation needed. English spaCy uses Penn
-# Treebank tags, which have no NN/ADJA/ADJD/VVFIN equivalents; the closest
-# analogous restriction (content nouns/adjectives + finite lexical verbs
-# only, excluding infinitives/gerunds/participles/modals/auxiliaries) is
-# hand-mapped below. French spaCy (fr_core_news_sm) has neither fine-grained
-# tag_ values (verified directly: tag_ == pos_ always for this model, unlike
-# German/English) nor a usable coarse VERB/AUX split fine enough on its own
-# for finiteness - that detail lives in token.morph's VerbForm feature
-# instead (Fin vs. Part/Inf, also verified directly), so the French branch
-# below checks morph rather than tag_. Motivation for adding this as its own
-# filter (as
-# opposed to the broader, longstanding _CONTENT_POS default): KATM runs on
-# 1870-1920 literary German (gius/orderofthings.pdf replication, see project
-# memory) produced several topics that were tight, low-overlap clusters of
-# verb forms sharing a grammatical/register class (all speech-act verbs,
-# all reproach/annoyance words, all perception verbs, ...) rather than a
-# shared subject matter - a cohesion/register signal, not a thematic one,
-# in exactly the sense the paper itself distinguishes. Restricting the
-# vocabulary finite verbs CAN be drawn from (this filter) is a direct,
-# targeted response to that failure mode.
-_PAPER_RESTRICTED_TAGS_DE = {"NN", "ADJA", "ADJD", "VVFIN"}
-_PAPER_RESTRICTED_NOUN_ADJ_TAGS_EN = {"NN", "NNS", "JJ", "JJR", "JJS"}
-_PAPER_RESTRICTED_FINITE_VERB_TAGS_EN = {"VBZ", "VBP", "VBD"}
-_PAPER_RESTRICTED_AUX_LEMMAS_EN = {"be", "have", "do"}
-
-
-def _passes_paper_restricted_filter(token, language: str) -> bool:
-    """True iff `token` is one of NN/ADJA/ADJD/VVFIN (German, exact STTS
-    match) or its hand-mapped English/French equivalent (see module comment
-    above _PAPER_RESTRICTED_TAGS_DE)."""
-    if language == "german":
-        return token.tag_ in _PAPER_RESTRICTED_TAGS_DE
-    if language == "french":
-        # fr_core_news_sm's tag_ carries no finiteness distinction (it just
-        # mirrors pos_) - VERB already excludes AUX in this model's own
-        # tagset (unlike English, where finite auxiliaries share VBZ/VBP/VBD
-        # with lexical verbs), so the only extra check needed is morph's
-        # VerbForm=Fin, which excludes participles/infinitives.
-        if token.pos_ in ("NOUN", "ADJ"):
-            return True
-        if token.pos_ == "VERB":
-            return token.morph.get("VerbForm") == ["Fin"]
-        return False
-    if token.tag_ in _PAPER_RESTRICTED_NOUN_ADJ_TAGS_EN:
-        return True
-    if token.tag_ in _PAPER_RESTRICTED_FINITE_VERB_TAGS_EN:
-        # VBZ/VBP/VBD also catches finite auxiliaries/modals ("is", "has",
-        # "did") which the paper's VVFIN (a *full*-verb tag in STTS,
-        # excluding auxiliaries by definition) would not - excluded here by
-        # lemma and by spaCy's own AUX tag so the restriction stays a
-        # faithful match rather than a looser approximation.
-        return token.pos_ != "AUX" and token.lemma_.lower() not in _PAPER_RESTRICTED_AUX_LEMMAS_EN
-    return False
-
-
 def extract_content_words(texts: List[str], min_df: int = 3,
                           method: str = "tfidf", language: str = "english",
-                          pos_filter: str = None, max_df: float = 1.0) -> List[str]:
+                          pos=None, max_df: float = 1.0) -> List[str]:
     """Extract content words from a corpus.
 
     Args:
@@ -386,29 +315,29 @@ def extract_content_words(texts: List[str], min_df: int = 3,
         method: ``"tfidf"`` (default), ``"spacy"`` or ``"sampled_pos"`` (
                 only: POS-tags a few sampled occurrence windows per word instead of the
                 whole corpus, ~14x faster than "spacy" on ELTeC-100 with ~97% precision /
-                89% recall against its vocabulary; honours pos_filter - see
+                89% recall against its vocabulary; honours `pos` - see
                 fast_content_words.py).
 
                 ``"tfidf"`` — fits a CountVectorizer and returns alphabetic
                 unigrams that pass stopword and sanity filters.  ~300× faster
                 than spaCy on large corpora; ~84% vocabulary overlap.
-                `pos_filter` has no effect with this method (no POS tags
-                are available) and is silently ignored.
+                `pos` has no effect with this method (no POS tags are
+                available); passing it raises a warning.
 
                 ``"spacy"`` — POS-tags every document with a spaCy pipeline
                 (en_core_web_sm / de_core_news_sm, selected by `language`) and
-                keeps content words per `pos_filter` (lemmatised).  More
+                keeps content words whose POS is in `pos` (lemmatised).  More
                 linguistically precise but very slow on corpora > ~5,000 docs.
-        language: ``"english"`` (default) or ``"german"``. Selects the
-                stopword list (both methods) and the spaCy model (``"spacy"``
-                method only).
-        pos_filter: ``None`` (default) — keep the broad, longstanding set
-                {NOUN, VERB, ADJ, ADV, PROPN} (spaCy universal POS), same as
-                always. ``"paper_restricted"`` — keep only NN/ADJA/ADJD/
-                VVFIN (German, exact) or its English equivalent (nouns,
-                adjectives, and *finite lexical* verbs only - see
-                _passes_paper_restricted_filter) per Uglanova & Gius 2020.
-                Only affects ``method="spacy"``.
+        language: ``"english"`` (default), ``"german"`` or ``"french"`` (or
+                ``"en"``/``"de"``/``"fr"``). Selects the stopword list and the
+                spaCy model of the POS-based methods.
+        pos:    Parts of speech to keep, as spaCy universal POS tags or aliases
+                (``"nouns"``, ``["nouns", "adjectives"]``; see katm.pos_filter).
+                ``None`` (default) keeps the broad set {NOUN, VERB, ADJ, ADV, PROPN}.
+                Applies to the POS-based methods (``"spacy"``, ``"sampled_pos"``,
+                ``"type_pos"``, ``"type_pos_templates"``). KATM passes it from
+                ``content_pos`` when ``content_pos_filter=True``. Ignored (with a
+                warning) by ``"tfidf"``, which has no POS tags.
         max_df: Maximum document-frequency *ratio* (0-1) - words appearing
                 in more than this fraction of documents are dropped, same
                 sense as sklearn's CountVectorizer max_df. 1.0 (default) is
@@ -422,15 +351,23 @@ def extract_content_words(texts: List[str], min_df: int = 3,
     Returns:
         Deduplicated sorted list of content words.
     """
+    from .pos_filter import resolve_language, resolve_pos
+    language = resolve_language(language)
+    allowed = resolve_pos(pos, "content_pos") if pos is not None else None
+    if method == "tfidf" and allowed is not None:
+        import warnings
+        warnings.warn("content POS filtering needs a POS-based content_words_method ('spacy', 'sampled_pos', "
+                      "'type_pos' or 'type_pos_templates'); method='tfidf' has no POS tags, so it is ignored.",
+                      stacklevel=2)
     if method == "spacy":
-        return _extract_content_words_spacy(texts, min_df, language, pos_filter, max_df)
+        return _extract_content_words_spacy(texts, min_df, language, allowed, max_df)
     if method == "sampled_pos":   #  see fast_content_words.py
         from .fast_content_words import extract_content_words_sampled
         return extract_content_words_sampled(texts, min_df=min_df, language=language,
-                                             pos_filter=pos_filter, max_df=max_df)
+                                             pos=allowed, max_df=max_df)
     if method in ("type_pos", "type_pos_templates"):   #  see fast_content_words.py
         from .fast_content_words import extract_content_words_typed
-        return extract_content_words_typed(texts, min_df=min_df, language=language, pos_filter=pos_filter,
+        return extract_content_words_typed(texts, min_df=min_df, language=language, pos=allowed,
                                            max_df=max_df,
                                            context="templates" if method == "type_pos_templates" else "none")
     if method != "tfidf":
@@ -541,7 +478,7 @@ def extract_content_words_streaming(corpus, min_df: int = 3, max_df: float = 0.9
 
 def extract_content_words_spacy_streaming(
     corpus, min_df: int = 3, max_df: float = 1.0, language: str = "english",
-    pos_filter: str = None, batch_size: int = 64, return_info: bool = False,
+    pos=None, batch_size: int = 64, return_info: bool = False,
     progress_every: int = 0,
 ):
     """Streaming counterpart of extract_content_words(method="spacy") - tags
@@ -586,7 +523,9 @@ def extract_content_words_spacy_streaming(
     if language != "english":
         raise NotImplementedError("extract_content_words_spacy_streaming currently supports English only")
 
-    _CONTENT_POS = {"NOUN", "VERB", "ADJ", "ADV", "PROPN"}
+    from .pos_filter import BROAD_CONTENT_POS, load_spacy, resolve_language
+    language = resolve_language(language)
+    _CONTENT_POS = frozenset(pos) if pos else BROAD_CONTENT_POS
     model_name = _SPACY_MODEL.get(language, language)
     nlp = spacy.load(model_name, disable=["parser", "ner", "senter"])
     nlp.max_length = 20_000_000  # parser/ner disabled, so long documents are safe to tag
@@ -607,8 +546,7 @@ def extract_content_words_spacy_streaming(
                  f"{elapsed:.0f}s elapsed ({n_docs/elapsed:.1f} docs/s)", flush=True)
         doc_lemmas: set = set()
         for token in doc:
-            keep = (_passes_paper_restricted_filter(token, language) if pos_filter == "paper_restricted"
-                   else token.pos_ in _CONTENT_POS)
+            keep = token.pos_ in _CONTENT_POS
             if keep:
                 lemma = token.lemma_.lower()
                 surface = token.text.lower()
@@ -630,7 +568,7 @@ def extract_content_words_spacy_streaming(
 
 
 def _extract_content_words_spacy(texts: List[str], min_df: int, language: str = "english",
-                                  pos_filter: str = None, max_df: float = 1.0) -> List[str]:
+                                  pos=None, max_df: float = 1.0) -> List[str]:
     """Lemma groups document-frequency (so e.g. "sang"/"singen"/"gesungen"
     all pool their counts under one lemma, same as before) - but the lemma
     string itself is never returned as a vocabulary entry. spaCy's German
@@ -647,7 +585,9 @@ def _extract_content_words_spacy(texts: List[str], min_df: int, language: str = 
     """
     import spacy
     from collections import defaultdict
-    _CONTENT_POS = {"NOUN", "VERB", "ADJ", "ADV", "PROPN"}
+    from .pos_filter import BROAD_CONTENT_POS, load_spacy, resolve_language
+    language = resolve_language(language)
+    _CONTENT_POS = frozenset(pos) if pos else BROAD_CONTENT_POS
     model_name = _SPACY_MODEL.get(language, language)  # allow passing a raw model name too
     nlp = spacy.load(model_name, disable=["parser", "ner", "senter"])
     # spaCy's default nlp.max_length=1_000_000 chars exists to guard parser/NER
@@ -666,8 +606,7 @@ def _extract_content_words_spacy(texts: List[str], min_df: int, language: str = 
     for doc in nlp.pipe(texts, batch_size=64, n_process=1):
         doc_lemmas: set = set()
         for token in doc:
-            keep = (_passes_paper_restricted_filter(token, language) if pos_filter == "paper_restricted"
-                    else token.pos_ in _CONTENT_POS)
+            keep = token.pos_ in _CONTENT_POS
             if keep:
                 lemma = token.lemma_.lower()
                 surface = token.text.lower()

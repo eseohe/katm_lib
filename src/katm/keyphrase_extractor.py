@@ -321,8 +321,9 @@ class KeyphraseExtractor:
                  n_keyphrases_per_chunk: int = 5,
                  gsc_candidate_ranking: str = "tfidf", gsc_candidate_pool=0.9,
                  gsc_chunk_size: int = 200, gsc_ngram_range: tuple = (1, 2),
-                 gsc_dedup: bool = True, gsc_method: str = "centroid",
-                 gsc_batch_size: int = 256, keybert_candidate_pos_filter: bool = False):
+                 gsc_dedup: bool = False, gsc_method: str = "centroid",
+                 gsc_batch_size: int = 256, keyphrase_pos_filter: bool = False,
+                 keyphrase_pos=("nouns", "proper_nouns")):
         """Initialize KeyphraseExtractor.
 
         Args:
@@ -428,7 +429,7 @@ class KeyphraseExtractor:
                 documents exceeding that.
             gsc_ngram_range: n-gram range for GSC candidate generation
                 (default (1, 2), independent of keybert_ngram_range).
-            gsc_dedup: If True (default), substring-deduplicates GSC's
+            gsc_dedup: If True (default False), substring-deduplicates GSC's
                 greedy selection — a candidate is skipped if it's a
                 substring of (or contains) an already-selected phrase, so
                 e.g. "wickham" doesn't also get picked after "mr wickham".
@@ -501,7 +502,9 @@ class KeyphraseExtractor:
         self._gsc_dedup = gsc_dedup
         self._gsc_method = gsc_method
         self._gsc_batch_size = gsc_batch_size
-        self._keybert_candidate_pos_filter = keybert_candidate_pos_filter
+        from .pos_filter import check_flag, resolve_language, resolve_pos
+        self._keyphrase_pos_filter = check_flag(keyphrase_pos_filter, "keyphrase_pos_filter")
+        self._keyphrase_pos = resolve_pos(keyphrase_pos, "keyphrase_pos")
         self._keybert_model = None
         self._yake_extractor = None
 
@@ -532,9 +535,9 @@ class KeyphraseExtractor:
 
     def _noun_final_candidate_vectorizer(self, documents: List[str]):
         """Build a CountVectorizer whose fixed vocabulary is restricted to
-        n-grams that are right-headed noun phrases (last token NOUN/PROPN) -
-        the English equivalent of the paper-restricted NN/ADJA/ADJD/VVFIN
-        idea (see utils.py's content_pos_filter), applied here at the
+        n-grams whose head (last token) has a part of speech in ``keyphrase_pos``
+        (default nouns and proper nouns; the unified keyphrase POS filter, see
+        katm.pos_filter) - applied here at the
         candidate-GENERATION stage instead of the final display-vocabulary
         stage. Diagnosed directly (see project memory, orderofthings
         anchor-pool investigation) as the actually-effective place to apply
@@ -554,7 +557,7 @@ class KeyphraseExtractor:
         "the tall man" a noun phrase and "very tall" not.
         """
         from sklearn.feature_extraction.text import CountVectorizer
-        from .utils import build_noun_final_vocab
+        from .utils import build_pos_vocab
 
         fixed = getattr(self, "_fixed_candidate_vocab", None)   # set by streaming: corpus-wide vocab
         if fixed is not None:
@@ -570,7 +573,7 @@ class KeyphraseExtractor:
             if not vocab:
                 vocab = {"\x00"}   # no candidate in this batch; do NOT fall back to the unrestricted vectorizer
         else:
-            vocab = build_noun_final_vocab(documents, self._language, self._keybert_ngram_range)
+            vocab = build_pos_vocab(documents, self._language, self._keybert_ngram_range, self._keyphrase_pos)
 
         if not vocab:
             return None  # caller falls back to KeyBERT's own default vectorizer
@@ -600,7 +603,7 @@ class KeyphraseExtractor:
                 top_n=self.n_keyphrases,
                 stop_words=self._keybert_stop_words,
             )
-            if self._keybert_candidate_pos_filter:
+            if self._keyphrase_pos_filter:
                 custom_vectorizer = self._noun_final_candidate_vectorizer(documents)
                 if custom_vectorizer is not None:
                     extract_kwargs["vectorizer"] = custom_vectorizer
@@ -934,19 +937,19 @@ class KeyphraseExtractor:
         chunk_size = self._gsc_chunk_size
 
         # Opt-in test of the same candidate-generation POS restriction
-        # keybert_candidate_pos_filter applies to algorithm="keybert" (see
+        # keyphrase_pos_filter applies to algorithm="keybert" (see
         # _noun_final_candidate_vectorizer's docstring) and
         # keyphrase_scope="global" applies via global_keyphrases.py's
-        # candidate_pos_filter - one shared flag, same meaning, now ported
+        # keyphrase_pos_filter - one shared flag, same meaning, now ported
         # to GSC too: computed ONCE over the whole corpus (one batched
         # spaCy pass via utils.build_noun_final_vocab, not one per
         # document) and used below to filter each document's own raw
         # CountVectorizer candidates down to right-headed noun phrases
         # before TF-IDF ranking ever sees them.
         noun_final_vocab = None
-        if self._keybert_candidate_pos_filter:
-            from .utils import build_noun_final_vocab
-            noun_final_vocab = build_noun_final_vocab(documents, self._language, self._gsc_ngram_range)
+        if self._keyphrase_pos_filter:
+            from .utils import build_pos_vocab
+            noun_final_vocab = build_pos_vocab(documents, self._language, self._gsc_ngram_range, self._keyphrase_pos)
 
         # ── Step 1: per-document candidate generation + pre-filtering
         # (cheap sklearn only, no embedding calls yet) ──────────────────

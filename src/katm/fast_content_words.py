@@ -17,9 +17,8 @@ handful of tagged occurrences settles. So:
   5. group words by their (sampled) spaCy lemma and keep a lemma if the ESTIMATED number of
      documents where it occurs with a passing tag (sum over its forms of df x sampled pass
      share) reaches min_df - the same criterion method="spacy" applies with exact counts.
-     POS filter: paper_restricted = NN/NNS/JJ/JJR/JJS + finite lexical verbs VBZ/VBP/VBD
-     (English; German/French tags are mapped by utils._passes_paper_restricted_filter);
-     None = broad NOUN/VERB/ADJ/ADV/PROPN. Returns the most frequent passing surface form per
+     POS filter: `pos` = the spaCy universal POS tags to keep (e.g. {"NOUN", "ADJ"}, or aliases such
+     as ["nouns", "adjectives"], see katm.pos_filter); None = broad NOUN/VERB/ADJ/ADV/PROPN. Returns the most frequent passing surface form per
      lemma (method="spacy" output convention).
 
 ELTeC-100 (25,411 passages, min_df=20, 2 CPU cores): 47 s vs 653 s for method="spacy";
@@ -40,25 +39,21 @@ from typing import Dict, List, Tuple
 
 _TOK = re.compile(r"[^\W\d_]+(?:['\-][^\W\d_]+)*|[.!?;:,\"]", re.UNICODE)
 _SENT_END = {".", "!", "?", '"'}
-_PR_NOUN_ADJ = {"NN", "NNS", "JJ", "JJR", "JJS"}
-_PR_FIN = {"VBZ", "VBP", "VBD"}
-_AUX = {"be", "have", "do"}
-_BROAD = {"NOUN", "VERB", "ADJ", "ADV", "PROPN"}
+from .pos_filter import BROAD_CONTENT_POS as _BROAD, resolve_pos as _resolve_pos
 
 
-def _passes(tok, pos_filter, language="english"):
-    if pos_filter == "paper_restricted" and language != "english":
-        from .utils import _passes_paper_restricted_filter
-        return _passes_paper_restricted_filter(tok, language)
-    if pos_filter == "paper_restricted":
-        if tok.tag_ in _PR_NOUN_ADJ:
-            return True
-        return tok.tag_ in _PR_FIN and tok.pos_ != "AUX" and tok.lemma_.lower() not in _AUX
-    return tok.pos_ in _BROAD
+def _passes(tok, pos, language="english"):
+    """True iff the token's spaCy universal POS is in ``pos`` (a set of UPOS tags, or anything
+    katm.pos_filter.resolve_pos accepts); ``None`` means the broad NOUN/VERB/ADJ/ADV/PROPN set."""
+    if pos is None:
+        return tok.pos_ in _BROAD
+    if not isinstance(pos, frozenset):
+        pos = _resolve_pos(pos, "content_pos")
+    return tok.pos_ in pos
 
 
 def extract_content_words_sampled(texts: List[str], min_df: int = 3, language: str = "english",
-                                  pos_filter: str = "paper_restricted", max_df: float = 1.0,
+                                  pos=None, max_df: float = 1.0,
                                   samples_per_word: int = 5, window: int = 8, min_pass_share: float = 0.5,
                                   max_cap_ratio: float = None, min_len: int = 2, seed: int = 0, decision: str = "lemma_df",
                                   return_info: bool = False):
@@ -119,7 +114,7 @@ def extract_content_words_sampled(texts: List[str], min_df: int = 3, language: s
     for (words, idx, lw), doc in zip(windows, nlp.pipe(docs, batch_size=512)):
         tok = doc[idx]
         seen[lw] += 1
-        passed[lw] += int(_passes(tok, pos_filter, language))
+        passed[lw] += int(_passes(tok, pos, language))
         lemma_of[lw][tok.lemma_.lower()] += 1
     t_tag = time.perf_counter() - t0
 
@@ -161,7 +156,7 @@ def extract_content_words_sampled(texts: List[str], min_df: int = 3, language: s
 # ---------------------------------------------------------------------------------------------
 def extract_content_words_sampled_streaming(
     corpus, min_df: int = 3, max_df: float = 1.0, language: str = "english",
-    pos_filter: str = "paper_restricted", samples_per_word: int = 5, window: int = 8,
+    pos=None, samples_per_word: int = 5, window: int = 8,
     min_pass_share: float = 0.5, max_cap_ratio: float = None, min_len: int = 2, seed: int = 0,
     decision: str = "lemma_df", batch_size: int = 512, return_info: bool = False,
 ):
@@ -277,7 +272,7 @@ def extract_content_words_sampled_streaming(
     for (w, idx, _), doc in zip(windows, nlp.pipe(docs, batch_size=batch_size)):
         tok = doc[idx]
         seen[w] += 1
-        passed[w] += int(_passes(tok, pos_filter, language))
+        passed[w] += int(_passes(tok, pos, language))
         lemma_of[w][tok.lemma_.lower()] += 1
     t_tag = time.perf_counter() - t0
 
@@ -315,7 +310,7 @@ _TEMPLATES = ("{w}", "It was {w} .", "They {w} it .", "the {w} of")
 
 def extract_content_words_typed_streaming(
     corpus, min_df: int = 3, max_df: float = 1.0, language: str = "english",
-    pos_filter: str = "paper_restricted", context: str = "none", max_cap_ratio: float = None,
+    pos=None, context: str = "none", max_cap_ratio: float = None,
     min_len: int = 2, return_info: bool = False,
 ):
     """Streaming counterpart of extract_content_words_typed (below) -
@@ -398,7 +393,7 @@ def extract_content_words_typed_streaming(
     docs = (Doc(nlp.vocab, words=ws) for _, _, ws in jobs)
     for (w, idx, _), doc in zip(jobs, nlp.pipe(docs, batch_size=2048)):
         tok = doc[idx]
-        passed[w] += int(_passes(tok, pos_filter, language))
+        passed[w] += int(_passes(tok, pos, language))
         lemma_of[w][tok.lemma_.lower()] += 1
     t_tag = time.perf_counter() - t0
 
@@ -413,7 +408,7 @@ def extract_content_words_typed_streaming(
 
 
 def extract_content_words_typed(texts: List[str], min_df: int = 3, language: str = "english",
-                                pos_filter: str = "paper_restricted", max_df: float = 1.0,
+                                pos=None, max_df: float = 1.0,
                                 context: str = "none", max_cap_ratio: float = None, min_len: int = 2,
                                 return_info: bool = False):
     """Type-level POS: each unique candidate word (df >= min_df) is tagged once, out of context.
@@ -473,7 +468,7 @@ def extract_content_words_typed(texts: List[str], min_df: int = 3, language: str
     docs = (Doc(nlp.vocab, words=ws) for _, _, ws in jobs)
     for (w, idx, _), doc in zip(jobs, nlp.pipe(docs, batch_size=2048)):
         tok = doc[idx]
-        passed[w] += int(_passes(tok, pos_filter, language))
+        passed[w] += int(_passes(tok, pos, language))
         lemma_of[w][tok.lemma_.lower()] += 1
     t_tag = time.perf_counter() - t0
 

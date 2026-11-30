@@ -48,7 +48,7 @@ def test_bad_clustering_method():
 
 @pytest.mark.parametrize("method", ["sampled_pos", "type_pos", "type_pos_templates"])
 def test_fast_content_words(method):
-    words = extract_content_words(DOCS, min_df=2, method=method, pos_filter="paper_restricted")
+    words = extract_content_words(DOCS, min_df=2, method=method, pos=["nouns", "adjectives", "verbs"])
     assert "striker" in words and "inflation" in words
     assert not {"the", "and", "after"} & set(words)
 

@@ -46,9 +46,9 @@ def iter_batches(factory, batch_size: int) -> Iterator[List[str]]:
         yield batch
 
 
-def build_noun_final_vocab_streaming(corpus, language: str, ngram_range: tuple, batch_size: int = 256,
-                                     progress_every: int = 0) -> set:
-    """Corpus-wide noun-final n-gram vocabulary (utils.build_noun_final_vocab) from a stream.
+def build_pos_vocab_streaming(corpus, language: str, ngram_range: tuple, pos=("NOUN", "PROPN"),
+                              batch_size: int = 256, progress_every: int = 0) -> set:
+    """Corpus-wide POS-headed n-gram vocabulary (utils.build_pos_vocab) from a stream.
 
     KeyBERT's POS-restricted candidates are NOT document-local: an n-gram is a candidate for a document if it
     is a right-headed noun phrase ANYWHERE in the call's documents. Extracting in batches with a per-batch
@@ -56,17 +56,20 @@ def build_noun_final_vocab_streaming(corpus, language: str, ngram_range: tuple, 
     whole stream (a set of distinct n-grams, not the corpus), after which every batch is extracted against
     the same vocabulary - identical to the in-memory result. Cost: one spaCy tagging pass over the corpus.
     """
-    from .utils import build_noun_final_vocab
+    from .utils import build_pos_vocab
     vocab: set = set()
     n, last, t0 = 0, 0, time.perf_counter()
     for batch in iter_batches(pairs_factory(corpus), batch_size):
-        vocab |= build_noun_final_vocab(batch, language, ngram_range)
+        vocab |= build_pos_vocab(batch, language, ngram_range, pos)
         n += len(batch)
         if progress_every and n - last >= progress_every:
             last = n
             el = time.perf_counter() - t0
-            print(f"  [pos vocab] {n} docs, {len(vocab)} noun-final n-grams, {el:.0f}s ({n / el:.1f} docs/s)", flush=True)
+            print(f"  [pos vocab] {n} docs, {len(vocab)} POS-filtered n-grams, {el:.0f}s ({n / el:.1f} docs/s)", flush=True)
     return vocab
+
+
+build_noun_final_vocab_streaming = build_pos_vocab_streaming   # earlier name
 
 
 def extract_perdoc_keyphrases_streaming(
@@ -109,22 +112,25 @@ def extract_perdoc_keyphrases_streaming(
 
 
 def extract_content_words_stream(corpus, min_df: int = 3, method: str = "tfidf", language: str = "english",
-                                 pos_filter: str = None, max_df: float = 1.0) -> List[str]:
+                                 pos=None, max_df: float = 1.0) -> List[str]:
     """Streaming dispatcher mirroring utils.extract_content_words(method=...)."""
     from . import fast_content_words as fcw
     from . import utils
+    from .pos_filter import resolve_language, resolve_pos
+    language = resolve_language(language)
+    pos = resolve_pos(pos, "content_pos") if pos is not None else None
     factory = pairs_factory(corpus)
     if language != "english" and method in ("tfidf", "spacy"):
         raise NotImplementedError(f'streaming content_words_method="{method}" supports English only')
     if method == "spacy":
         return utils.extract_content_words_spacy_streaming(factory, min_df=min_df, max_df=max_df, language=language,
-                                                           pos_filter=pos_filter)
+                                                           pos=pos)
     if method == "sampled_pos":
         return fcw.extract_content_words_sampled_streaming(factory, min_df=min_df, max_df=max_df, language=language,
-                                                           pos_filter=pos_filter)
+                                                           pos=pos)
     if method in ("type_pos", "type_pos_templates"):
         return fcw.extract_content_words_typed_streaming(
-            factory, min_df=min_df, max_df=max_df, language=language, pos_filter=pos_filter,
+            factory, min_df=min_df, max_df=max_df, language=language, pos=pos,
             context="templates" if method == "type_pos_templates" else "none")
     vocab, _ = utils.extract_content_words_streaming(factory, min_df=min_df, language=language)
     return vocab

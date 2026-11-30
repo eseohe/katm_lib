@@ -102,12 +102,18 @@ def extract_global_keyphrases(
     top_k_docs: "int | None" = None,
     ranking_mode: str = "top_k_average",
     membership_n_per_doc: int = 10,
-    candidate_pos_filter: bool = False,
+    keyphrase_pos_filter: bool = False,
     exclude_abstract_suffixes: bool = False,
+    keyphrase_pos=("nouns", "proper_nouns"),
 ) -> List[str]:
     """
+    keyphrase_pos_filter / keyphrase_pos: the unified POS filter (see katm.pos_filter). False
+        (default) = plain CountVectorizer candidates. True = only candidates whose head (last
+        token) has a part of speech in ``keyphrase_pos`` (spaCy universal POS tags or aliases;
+        default nouns and proper nouns), via utils.build_pos_vocab.
+
     exclude_abstract_suffixes: False (default). Only has any effect when
-        candidate_pos_filter=True and language="german" - passed straight
+        keyphrase_pos_filter=True and language="german" - passed straight
         through to utils.build_noun_final_vocab (see its own docstring):
         additionally drops German candidates headed by a word ending in a
         productive abstract-nominalization suffix (-ung/-heit/-keit/-nis/
@@ -116,11 +122,11 @@ def extract_global_keyphrases(
         nouns more than English's, on matched novels - see project notes)
         responds to a language-specific tightening on top of the plain
         noun-final filter.
-    candidate_pos_filter: False (default, unchanged behavior - plain
-        CountVectorizer candidates, stop-word-filtered only). If True,
-        restricts the candidate pool itself to right-headed noun phrases
-        (last token NOUN/PROPN) before ranking - the global-scope test of
-        keyphrase_scope="per_document"'s own keybert_candidate_pos_filter
+    (historical note on the former candidate_pos_filter flag) False = plain
+        CountVectorizer candidates, stop-word-filtered only. True
+        restricts the candidate pool itself to right-headed phrases
+        (last token in keyphrase_pos) before ranking - the global-scope test of
+        keyphrase_scope="per_document"'s own keyphrase_pos_filter
         fix (see utils.build_noun_final_vocab and keyphrase_extractor
         .KeyphraseExtractor._noun_final_candidate_vectorizer's docstring
         for the original diagnosis: grammatical/register-class topics -
@@ -175,7 +181,7 @@ def extract_global_keyphrases(
     # min_anchor_df larger than the corpus itself (tiny test corpora).
     min_df = min(min_df, n_docs)
 
-    if candidate_pos_filter:
+    if keyphrase_pos_filter:
         # Opt-in test of the per-document path's own fix (see
         # keyphrase_extractor.KeyphraseExtractor._noun_final_candidate_
         # vectorizer / utils.build_noun_final_vocab): restrict the candidate
@@ -186,9 +192,9 @@ def extract_global_keyphrases(
         # on the resulting document-term matrix - same threshold semantics
         # (min_df as an absolute doc count, max_df as a ratio) as the
         # unrestricted branch just above.
-        from .utils import build_noun_final_vocab
-        vocab = build_noun_final_vocab(documents, language, keybert_ngram_range,
-                                        exclude_abstract_suffixes=exclude_abstract_suffixes)
+        from .utils import build_pos_vocab
+        vocab = build_pos_vocab(documents, language, keybert_ngram_range, keyphrase_pos,
+                                exclude_abstract_suffixes=exclude_abstract_suffixes)
         if not vocab:
             return []  # no noun-final candidates found; caller sees an empty pool
         cv = CountVectorizer(vocabulary=sorted(vocab), ngram_range=keybert_ngram_range,

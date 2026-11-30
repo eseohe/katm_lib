@@ -24,6 +24,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
+    "scipy",
     "scikit-learn",
     "sentence-transformers",
     "torch",
@@ -41,6 +42,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+static = ["model2vec"]            # static embeddings for keyphrase_scope="flake"
+faiss = ["faiss-cpu"]             # FLaKE dense/hybrid relevance backends
+parquet = ["pyarrow"]             # katm.flake.iter_parquet_texts
 dev = [
     "pytest",
     "jupyter",

@@ -46,12 +46,14 @@ class KATM:
         yake_use_position: bool = False,
         tfidf_ngram_range: tuple = (1, 2),
         keybert_ngram_range: tuple = (1, 2),
-        keybert_candidate_pos_filter: bool = False,
+        keyphrase_pos_filter: bool = False,
+        keyphrase_pos: Union[str, List[str]] = ("nouns", "proper_nouns"),
         exclude_abstract_suffixes: bool = False,
         content_words_method: str = "tfidf",
-        content_pos_filter: str = None,
+        content_pos_filter: bool = False,
+        content_pos: Union[str, List[str]] = ("nouns", "adjectives", "verbs"),
         normalize_embeddings: bool = False,
-        anchor_dedup_threshold: float = 0.85,
+        anchor_dedup_threshold: Optional[float] = None,
         min_anchor_df: int = 2,
         max_anchor_df_ratio: float = 0.4,
         mmr_diversity: float = 0.3,
@@ -85,11 +87,16 @@ class KATM:
         proper_noun_ner_labels: Union[str, List[str]] = ("PERSON", "GPE", "ORG"),
         proper_nouns_extra: Optional[List[str]] = None,
         proper_nouns_keep: Optional[List[str]] = None,
+        nonword_filter: bool = False,
+        nonword_min_docs: int = 2,
+        nonword_keep: Optional[List[str]] = None,
+        nonword_drop: Optional[List[str]] = None,
+        nonword_lexicon=None,
         gsc_candidate_ranking: str = "tfidf",
         gsc_candidate_pool=0.9,
         gsc_chunk_size: int = 200,
         gsc_ngram_range: tuple = (1, 2),
-        gsc_dedup: bool = True,
+        gsc_dedup: bool = False,
         gsc_method: str = "centroid",
         gsc_batch_size: int = 256,
         contextual_anchor_embedding: bool = False,
@@ -111,13 +118,16 @@ class KATM:
         anchor_isolation_method: str = "concentration",
         word_scoring: str = "similarity",
         exclude_words: Optional[List[str]] = None,
+        keybert_candidate_pos_filter: Optional[bool] = None,
     ):
         """Initialize KATM model.
 
         Args:
             kp_algorithm: Keyphrase extraction algorithm ("keybert", "rake", or "yake").
             n_keyphrases: Number of keyphrases to extract per document.
-            embedding_model: Sentence-transformer model name.
+            embedding_model: Sentence-transformer model name, or
+                ``"model2vec:<name-or-dir>"`` for a static (Model2Vec) model
+                (only with ``keyphrase_scope="flake"``).
             n_topics: Number of topics to discover, OR the string "auto" to
                 select it automatically from the anchor embeddings during
                 fit() (see n_topics_range/n_topics_method). After fit(),
@@ -153,7 +163,8 @@ class KATM:
                 appearing earlier in a document score higher). Defaults to False
                 because position systematically lifts header/boilerplate tokens.
             anchor_dedup_threshold: Cosine similarity threshold for greedy
-                semantic deduplication of the anchor pool. Set to None to disable.
+                semantic deduplication of the anchor pool. None (default) = no
+                dedup; e.g. 0.85 turns it on (0.80 stricter, 0.90 looser).
             min_anchor_df: Minimum number of documents a keyphrase must appear
                 in to be included in the anchor pool. Removes hapax phrases that
                 are too specific to one document. Default 2.
@@ -223,19 +234,26 @@ class KATM:
             keybert_ngram_range: n-gram range for KeyBERT candidate generation.
                 Default (1, 2). Use (1, 3) if you need longer anchor phrases but
                 expect ~2× longer extraction time.
-            keybert_candidate_pos_filter: If True, restricts KeyBERT's own
-                candidate n-grams (i.e. the phrases that go on to become
-                anchors, not just the final display vocabulary -
-                content_pos_filter above only affects the latter) to
-                right-headed noun phrases (last token NOUN/PROPN), via a
-                custom fixed-vocabulary CountVectorizer built from spaCy POS
-                tags. Diagnosed as the correctly-scoped fix for topics that
-                form as tight but non-thematic clusters of words sharing a
-                grammatical/register class (e.g. "said/asked/murmured", all
-                speech verbs) rather than a shared subject - see
-                keyphrase_extractor.py's _noun_final_candidate_vectorizer.
+            keyphrase_pos_filter: False (default) or True. Part-of-speech filter on the
+                candidate keyphrases (the anchors), applied the same way for every
+                ``keyphrase_scope`` ("per_document", "global", "flake") and with
+                ``streaming=True`` (not FLaKE streaming). When True, a candidate n-gram
+                is kept only if its head (last token) has a part of speech listed in
+                ``keyphrase_pos``, and stop-word / punctuation / non-alphabetic
+                tokens are excluded; needs the spaCy model of ``language``. Diagnosed
+                as the correctly-scoped fix for topics that form as tight but
+                non-thematic clusters of words sharing a grammatical/register class
+                (e.g. "said/asked/murmured", all speech verbs): filter the anchors,
+                not just the displayed words (see ``content_pos_filter``).
+            keyphrase_pos: Which parts of speech to keep when ``keyphrase_pos_filter=True``:
+                spaCy universal POS tags or plain aliases, as a string or list -
+                ``"nouns"``, ``["nouns", "proper_nouns"]`` (default), ``"NOUN,ADJ"``,
+                ``["verbs"]``. Works for English, German and French (spaCy maps each
+                language's own tagset to the same universal tags); see katm.pos_filter
+                for the full list. French places adjectives after nouns, so for French
+                bigrams use ``["nouns", "adjectives"]``.
             exclude_abstract_suffixes: False (default). Only has any effect
-                when keybert_candidate_pos_filter=True and language="german" -
+                when keyphrase_pos_filter=True and language="german" -
                 additionally drops candidates headed by a word ending in a
                 productive German abstract-nominalization suffix (-ung/
                 -heit/-keit/-nis/-schaft/-tum: Verwunderung, Dankbarkeit,
@@ -252,22 +270,18 @@ class KATM:
                 gives spaCy-like POS filtering by tagging only a few
                 sampled occurrences of each word (+ a capitalisation name filter for
                 English) - see fast_content_words.py.
-            content_pos_filter: ``None`` (default) or ``"paper_restricted"``.
-                Only affects content_words_method="spacy". None keeps the
-                longstanding broad POS set {NOUN, VERB, ADJ, ADV, PROPN}.
-                "paper_restricted" keeps only NN/ADJA/ADJD/VVFIN (German,
-                exact STTS match) or its hand-mapped English equivalent —
-                nouns, adjectives, and *finite lexical* verbs only, excluding
-                infinitives/gerunds/participles/adverbs/proper nouns/modals/
-                auxiliaries — per Uglanova & Gius 2020 ("The Order of
-                Things", CHR 2020), whose LDA runs on German literary prose
-                found this restriction gave their cleanest topic models. Add
-                this if your topics are forming as tight but non-thematic
-                clusters of words sharing a grammatical/register class
-                (e.g. all speech-act verbs, all reproach words) rather than
-                a shared subject — see utils.py's
-                _passes_paper_restricted_filter for the exact tag mapping.
-                Default None preserves prior behavior byte-for-byte.
+            content_pos_filter: False (default) or True. Part-of-speech filter on the topic-word
+                vocabulary, same pattern as ``keyphrase_pos_filter``. True keeps only
+                words whose part of speech is in ``content_pos``. Needs a POS-based
+                ``content_words_method`` ("spacy", "sampled_pos", "type_pos",
+                "type_pos_templates"); with "tfidf" (no POS tags) it warns and is
+                ignored. False keeps each method's own default: the broad
+                {NOUN, VERB, ADJ, ADV, PROPN} set for the POS methods, no POS
+                restriction for "tfidf".
+            content_pos: Which parts of speech to keep when ``content_pos_filter=True``;
+                same specification as ``keyphrase_pos``. Default
+                ``["nouns", "adjectives", "verbs"]``. Add ``"proper_nouns"`` to keep names,
+                leave out ``"verbs"`` for noun/adjective-only topics.
             normalize_embeddings: If True, L2-normalise all embeddings before
                 GMM fitting and downstream assignment. This projects keyphrases,
                 words, and documents onto the unit sphere so the GMM covariance
@@ -475,7 +489,7 @@ class KATM:
             stream_progress_every: print a progress line every N documents during the
                 streaming KeyBERT/POS-vocabulary passes (0 = silent).
             stream_candidate_vocab: only for kp_algorithm="keybert" with
-                keybert_candidate_pos_filter=True. KeyBERT's noun-final candidate vocabulary
+                keyphrase_pos_filter=True. KeyBERT's POS-filtered candidate vocabulary
                 is corpus-wide (an n-gram is a candidate for every document if it is a noun
                 phrase anywhere), so "global" (default) first streams one spaCy pass to build it,
                 then extracts batch by batch against it - identical anchors to streaming=False.
@@ -542,6 +556,30 @@ class KATM:
             proper_nouns_extra: Names to remove regardless of detection, e.g.
                 characters people write in lower case on social media.
             proper_nouns_keep: Words never to remove even if detected.
+            nonword_filter: False (default, unchanged behavior) or True. Removes
+                non-words from the documents before keyphrase extraction and
+                vocabulary building, so they can be neither anchors nor topic
+                words: dialect spellings ("dat", "wuz"), foreign function words
+                ("und", "der", "est"), archaic forms ("thou", "hath"), OCR debris,
+                and tokens that occur in fewer than nonword_min_docs documents.
+                A token is kept only if it (or its lemma / a regular inflection)
+                is in the language's word list (WordNet + system word lists +
+                stop words). Removed tokens become a comma so no phrase can span
+                the gap. Measured on 1,518 folktales removes ~2.4% of tokens and
+                lifts embedding coherence of topics. Runs before the proper-noun
+                filter; not supported with streaming=True. English is built in
+                (needs NLTK's wordnet + stopwords data); for other languages pass
+                nonword_lexicon. After fit(): nonword_report_ (counts, token share
+                removed, the removed tokens).
+            nonword_min_docs: A token must occur in at least this many distinct
+                documents to be kept (clamped to the number of documents).
+                Default 2. Use 1 to keep single-document words.
+            nonword_keep: Words always kept (e.g. domain terms missing from the
+                dictionary).
+            nonword_drop: Extra words always removed.
+            nonword_lexicon: Extra words to treat as valid (an iterable, or a path
+                to a one-word-per-line file). Required for languages other than
+                English, where it is the whole word list.
         """
         self.kp_algorithm = kp_algorithm
         self.n_keyphrases = n_keyphrases
@@ -553,10 +591,18 @@ class KATM:
         self.yake_use_position = yake_use_position
         self.tfidf_ngram_range = tfidf_ngram_range
         self.keybert_ngram_range = keybert_ngram_range
-        self.keybert_candidate_pos_filter = keybert_candidate_pos_filter
+        from .pos_filter import check_flag, resolve_language, resolve_pos
+        if keybert_candidate_pos_filter is not None:   # deprecated alias
+            import warnings
+            warnings.warn("keybert_candidate_pos_filter is deprecated; use keyphrase_pos_filter (and keyphrase_pos "
+                          "to say which parts of speech to keep).", DeprecationWarning, stacklevel=2)
+            keyphrase_pos_filter = keyphrase_pos_filter or bool(keybert_candidate_pos_filter)
+        self.keyphrase_pos_filter = check_flag(keyphrase_pos_filter, "keyphrase_pos_filter")
+        self.keyphrase_pos = sorted(resolve_pos(keyphrase_pos, "keyphrase_pos"))
         self.exclude_abstract_suffixes = exclude_abstract_suffixes
         self.content_words_method = content_words_method
-        self.content_pos_filter = content_pos_filter
+        self.content_pos_filter = check_flag(content_pos_filter, "content_pos_filter")
+        self.content_pos = sorted(resolve_pos(content_pos, "content_pos"))
         self.normalize_embeddings = normalize_embeddings
         self.anchor_dedup_threshold = anchor_dedup_threshold
         self.min_anchor_df = min_anchor_df
@@ -570,7 +616,7 @@ class KATM:
         self.exclusive_assignment = exclusive_assignment
         self.keybert_use_mmr = keybert_use_mmr
         self.keybert_diversity = keybert_diversity
-        self.language = language
+        self.language = resolve_language(language)
         self.n_topics_range = n_topics_range
         self.n_topics_method = n_topics_method
         self.n_topics_covariance_type = n_topics_covariance_type
@@ -638,6 +684,15 @@ class KATM:
         self.proper_nouns_keep = {w.lower() for w in (proper_nouns_keep or [])}
         self.proper_nouns_: Optional[set] = None
         self.proper_noun_report_: Optional[dict] = None
+        from .pos_filter import check_flag as _check_flag
+        self.nonword_filter = _check_flag(nonword_filter, "nonword_filter")
+        if int(nonword_min_docs) < 1:
+            raise ValueError("nonword_min_docs must be >= 1")
+        self.nonword_min_docs = int(nonword_min_docs)
+        self.nonword_keep = [w.lower() for w in (nonword_keep or [])]
+        self.nonword_drop = [w.lower() for w in (nonword_drop or [])]
+        self.nonword_lexicon = nonword_lexicon
+        self.nonword_report_: Optional[dict] = None
         self.gsc_candidate_ranking = gsc_candidate_ranking
         self.gsc_candidate_pool = gsc_candidate_pool
         self.gsc_chunk_size = gsc_chunk_size
@@ -742,8 +797,24 @@ class KATM:
                 raise NotImplementedError("proper_noun_filter is not supported with streaming=True")
             documents = self._scrub_proper_nouns(documents)
 
+        # Step 0b (optional): remove non-words (dialect, foreign, archaic, OCR junk, one-document
+        # tokens). Runs after the name scrub. No-op unless nonword_filter.
+        self.nonword_report_ = None
+        if self.nonword_filter:
+            if self.streaming:
+                raise NotImplementedError("nonword_filter is not supported with streaming=True")
+            from .text_cleaning import clean_documents
+            documents, self.nonword_report_ = clean_documents(
+                documents, self.language, self.nonword_min_docs, self.nonword_keep,
+                self.nonword_drop, self.nonword_lexicon)
+
         # Step 1: Load the shared embedder first so KeyBERT can reuse it
         embedder = SentenceEmbedder(model_name=self.embedding_model)
+        if getattr(embedder, "is_static", False) and self.keyphrase_scope != "flake":
+            raise ValueError(
+                "a static embedding model (embedding_model='model2vec:...') only supports "
+                "keyphrase_scope='flake'; per_document/global scopes need a sentence-transformers model "
+                "(they use its tokenizer / KeyBERT).")
         import os as _os2
         if _os2.environ.get("KATM_EMBED_CACHE"):
             # experiment-only: memoise encodings across fits in one process, so
@@ -760,15 +831,25 @@ class KATM:
         elif self.keyphrase_scope == "flake":
             # FLaKE: one corpus-level, coverage-aware selection of the whole
             # anchor pool (see flake/core.py).
-            import os as _os, sys as _sys
-            _root = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), ".."))
-            if _root not in _sys.path:
-                _sys.path.insert(0, _root)
             from ._flake import flake_core
             extract_flake_keyphrases = flake_core().extract_flake_keyphrases
             fk = dict(ngram_range=self.keybert_ngram_range, language=self.language,
                       min_df=self.min_anchor_df, max_df=self.max_anchor_df_ratio)
+            if self.keyphrase_pos_filter:   # the unified keyphrase POS filter, same as the other scopes
+                fk.update(candidate_pos_filter=True, candidate_pos=self.keyphrase_pos,
+                          exclude_abstract_suffixes=self.exclude_abstract_suffixes)
             fk.update(self.flake_kwargs)
+            if fk.pop("exclude_names", False):
+                # same behaviour as katm.flake.FLaKE(exclude_names=True): drop candidates containing a
+                # token that is capitalised >=70% of the time mid-sentence (people, teams, places)
+                from .flake.common import build_candidates
+                from .flake.core import name_like_phrases
+                _cands, _ = build_candidates(
+                    documents, fk["ngram_range"], fk["language"], fk["min_df"], fk["max_df"],
+                    fk.get("candidate_pos_filter", False), fk.get("exclude_abstract_suffixes", False),
+                    contiguous=fk.get("contiguous_ngrams", False), extra_stop_words=fk.get("extra_stop_words"),
+                    pos=fk.get("candidate_pos", ("nouns", "proper_nouns")))
+                fk["exclude_phrases"] = sorted(name_like_phrases(documents, _cands) | set(fk.get("exclude_phrases") or ()))
             n_parts = int(fk.pop("partitions", 1))
             part_seed = int(fk.pop("partition_seed", 0))
             if n_parts <= 1:
@@ -835,9 +916,10 @@ class KATM:
                 # Reuses the same flag the "per_document" path uses for its
                 # own candidate-generation POS restriction (see
                 # global_keyphrases.extract_global_keyphrases's
-                # candidate_pos_filter docstring) - one flag, same meaning,
+                # keyphrase_pos_filter docstring) - one flag, same meaning,
                 # regardless of keyphrase_scope.
-                candidate_pos_filter=self.keybert_candidate_pos_filter,
+                keyphrase_pos_filter=self.keyphrase_pos_filter,
+                keyphrase_pos=self.keyphrase_pos,
                 exclude_abstract_suffixes=self.exclude_abstract_suffixes,
             )
         else:
@@ -851,7 +933,7 @@ class KATM:
                 yake_use_position=self.yake_use_position,
                 tfidf_ngram_range=self.tfidf_ngram_range,
                 keybert_ngram_range=self.keybert_ngram_range,
-                keybert_candidate_pos_filter=self.keybert_candidate_pos_filter,
+                keyphrase_pos_filter=self.keyphrase_pos_filter, keyphrase_pos=self.keyphrase_pos,
                 keybert_use_mmr=self.keybert_use_mmr,
                 keybert_diversity=self.keybert_diversity,
                 keybert_stop_words=kp_stop_words,
@@ -1048,12 +1130,12 @@ class KATM:
             content_words = extract_content_words_stream(factory, min_df=self.min_df,
                                                          method=self.content_words_method,
                                                          language=self.language,
-                                                         pos_filter=self.content_pos_filter)
+                                                         pos=(self.content_pos if self.content_pos_filter else None))
         else:
             content_words = extract_content_words(documents, min_df=self.min_df,
                                                    method=self.content_words_method,
                                                    language=self.language,
-                                                   pos_filter=self.content_pos_filter)
+                                                   pos=(self.content_pos if self.content_pos_filter else None))
         if self.exclude_words:   # (e.g. character / place names in fiction)
             _ex = set(self.exclude_words)
             content_words = [w for w in content_words if w not in _ex]
@@ -1151,6 +1233,13 @@ class KATM:
             fk = dict(ngram_range=self.keybert_ngram_range, language=self.language,
                       min_df=self.min_anchor_df, max_df=self.max_anchor_df_ratio, segment_words=None)
             fk.update(self.flake_kwargs)
+            if self.keyphrase_pos_filter or fk.get("candidate_pos_filter"):
+                raise NotImplementedError("keyphrase_pos_filter is not supported with keyphrase_scope='flake' and "
+                                          "streaming=True (streaming FLaKE builds its candidates on the fly); use "
+                                          "streaming=False or kp_algorithm='keybert' with streaming")
+            if fk.pop("exclude_names", False):
+                raise NotImplementedError("flake_kwargs['exclude_names'] is not supported with streaming=True; "
+                                          "pass flake_kwargs['exclude_phrases'] (e.g. from katm.flake.name_like_phrases)")
             if int(fk.pop("partitions", 1)) > 1:
                 raise NotImplementedError("streaming=True does not support flake_kwargs['partitions']")
             fk.pop("partition_seed", None)
@@ -1174,7 +1263,7 @@ class KATM:
             algorithm=self.kp_algorithm, n_keyphrases=self.n_keyphrases, pretrained_model=embedder._model,
             yake_use_position=self.yake_use_position, tfidf_ngram_range=self.tfidf_ngram_range,
             keybert_ngram_range=self.keybert_ngram_range,
-            keybert_candidate_pos_filter=self.keybert_candidate_pos_filter,
+            keyphrase_pos_filter=self.keyphrase_pos_filter, keyphrase_pos=self.keyphrase_pos,
             keybert_use_mmr=self.keybert_use_mmr, keybert_diversity=self.keybert_diversity,
             keybert_stop_words=kp_stop_words, language=self.language,
             long_document_strategy=self.long_document_strategy,
@@ -1182,11 +1271,11 @@ class KATM:
             gsc_candidate_pool=self.gsc_candidate_pool, gsc_chunk_size=self.gsc_chunk_size,
             gsc_ngram_range=self.gsc_ngram_range, gsc_dedup=self.gsc_dedup, gsc_method=self.gsc_method,
             gsc_batch_size=self.gsc_batch_size)
-        if (self.kp_algorithm == "keybert" and self.keybert_candidate_pos_filter
+        if (self.kp_algorithm == "keybert" and self.keyphrase_pos_filter
                 and self.stream_candidate_vocab == "global" and self.long_document_strategy not in ("chunk", "chunk_extract")):
-            from .streaming import build_noun_final_vocab_streaming
-            extractor._fixed_candidate_vocab = build_noun_final_vocab_streaming(
-                factory, self.language, self.keybert_ngram_range, progress_every=self.stream_progress_every)
+            from .streaming import build_pos_vocab_streaming
+            extractor._fixed_candidate_vocab = build_pos_vocab_streaming(
+                factory, self.language, self.keybert_ngram_range, self.keyphrase_pos, progress_every=self.stream_progress_every)
         phrases, info = extract_perdoc_keyphrases_streaming(
             factory, extractor, min_df=self.min_anchor_df, max_df_ratio=self.max_anchor_df_ratio,
             batch_size=self.stream_batch_size, progress_every=self.stream_progress_every, return_info=True)

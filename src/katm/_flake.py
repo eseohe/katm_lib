@@ -1,30 +1,18 @@
-"""Lazy access to the optional ``flake`` library (FLaKE keyphrase extraction).
+"""Access to the built-in FLaKE implementation (``katm.flake``).
 
-KATM only needs it for ``keyphrase_scope="flake"`` and for streaming content-word
-extraction, so it is imported on first use rather than at ``import katm``.
+FLaKE (Facility-Location Keyphrase Extraction) ships inside KATM; there is no
+separate package to install. These accessors keep ``import katm`` cheap: the
+FLaKE modules (scipy, nltk, ...) are imported on first use.
 """
 
 
-def _missing(err: ImportError):
-    return ImportError(
-        "this option needs the 'flake' library (FLaKE keyphrase extraction). "
-        "Install it, e.g. `pip install -e /path/to/flake`."
-    ).with_traceback(err.__traceback__)
-
-
 def flake_core():
-    """The ``flake.core`` module (extract_flake_keyphrases, select_facility_location)."""
-    try:
-        from flake import core
-    except ImportError as e:
-        raise _missing(e) from e
+    """``katm.flake.core`` (extract_flake_keyphrases, select_facility_location)."""
+    from .flake import core
     return core
 
 
 def flake_stream():
-    """The ``flake.stream`` module (streaming extractor, corpus readers)."""
-    try:
-        from flake import stream
-    except ImportError as e:
-        raise _missing(e) from e
+    """``katm.flake.stream`` (streaming extractor, corpus readers)."""
+    from .flake import stream
     return stream

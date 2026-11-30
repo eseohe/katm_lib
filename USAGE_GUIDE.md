@@ -207,7 +207,7 @@ model = KATM(
     keybert_ngram_range=(1, 2),      # n-gram range for KeyBERT candidates
     content_words_method="tfidf",    # "tfidf" (~fast) or "spacy" (~precise)
     normalize_embeddings=False,      # L2-normalise embeddings before GMM
-    anchor_dedup_threshold=0.85,     # Cosine threshold for semantic anchor dedup
+    anchor_dedup_threshold=None,     # None = no dedup (default); e.g. 0.85 turns on semantic anchor dedup
     min_anchor_df=2,                 # Min docs a keyphrase must appear in
     max_anchor_df_ratio=0.4,         # Max fraction of docs a phrase may appear in
     mmr_diversity=0.3,               # MMR lambda: relevance/diversity trade-off
@@ -232,14 +232,22 @@ model = KATM(
     proper_noun_min_ratio=0.8,       # min capitalised/PROPN share of a word's occurrences
     proper_nouns_extra=None,         # names to always remove (e.g. lower-case social-media spellings)
     proper_nouns_keep=None,          # words never to remove
+    nonword_filter=False,            # True: remove non-words (dialect, foreign, archaic, OCR junk, 1-doc tokens) before extraction
+    nonword_min_docs=2,              # a token must occur in >= this many documents to be kept
+    nonword_keep=None,               # words always kept (dictionary gaps, domain terms)
+    nonword_drop=None,               # words always removed
+    nonword_lexicon=None,            # extra valid words (iterable or path); required for non-English languages
     compute_doc_topic_probs=False,   # Populate doc_topic_probs_ during fit() (costly; see 7.2)
     lemma_dedup=False,               # Exclude same-lemma words within one topic's word list
     centroid_mode="mean",            # "mean" | "max" | "top_k_anchors" | "blend"
     centroid_blend_alpha=0.5,        # centroid_mode="blend" only
     centroid_top_k=3,                # centroid_mode="top_k_anchors" only
-    keybert_candidate_pos_filter=False,  # Restrict KeyBERT candidates to noun-final phrases
-    content_pos_filter=None,         # None or "paper_restricted" (content_words_method="spacy" only)
-    exclude_abstract_suffixes=False, # German-only, keyphrase_scope="global" only
+    keyphrase_pos_filter=False,      # POS filter on the anchors: True/False ...
+    keyphrase_pos=["nouns", "proper_nouns"],  # ... and which parts of speech to keep
+    content_pos_filter=False,        # POS filter on the topic words: True/False ...
+    content_pos=["nouns", "adjectives", "verbs"],  # ... and which parts of speech to keep
+    language="english",              # "english" | "german" | "french" (or en/de/fr); picks the spaCy model
+    exclude_abstract_suffixes=False, # German-only, needs keyphrase_pos_filter=True
     contextual_anchor_embedding=False,  # Embed anchors from real occurrences, not bare strings
     contextual_max_occurrences=20,   # contextual_anchor_embedding=True only
     discard_hub_clusters=False,      # Overcluster and discard the generic-residue component(s)
@@ -257,12 +265,12 @@ model = KATM(
 | `n_topics` | More topics = finer granularity. Use domain knowledge or grid-search with coherence metrics. |
 | `min_df` | Small corpus (<100 docs) → reduce to 1-2. Large corpus (>10k) → increase to 5-10. |
 | `content_words_method` | Need speed → `"tfidf"` (default). Need linguistic precision → `"spacy"` (requires `en_core_web_sm`). |
-| `anchor_dedup_threshold` | Set to `None` to disable dedup. Reduce to 0.80 for stricter dedup. Increase to 0.90 for looser dedup. |
+| `anchor_dedup_threshold` | Off by default (`None`). Set e.g. 0.85 to dedup near-duplicate anchors; lower (0.80) is stricter, higher (0.90) looser. |
 | `normalize_embeddings` | Enable when documents and keyphrases have very different lengths (improves GMM robustness). |
 | `centroid_mode` | A topic mixes a tight, repetitive anchor subgroup with a scattered one and the word list underrepresents the scattered subgroup → try `"max"`, `"top_k_anchors"`, or `"blend"` instead of `"mean"`. |
 | `lemma_dedup` | A topic's word list shows near-duplicate inflections of the same word (e.g. "running"/"run") that `mmr_max_sim` didn't catch. |
-| `keybert_candidate_pos_filter` | Topics look like grammatical/register clusters (all speech verbs, all reproach words) instead of subject-matter clusters. |
-| `content_pos_filter="paper_restricted"` | Same symptom as above but on literary/narrative prose specifically — restricts to nouns, adjectives, and finite lexical verbs only (Uglanova & Gius 2020). |
+| `keyphrase_pos_filter=True` (+ `keyphrase_pos`) | Topics look like grammatical/register clusters (all speech verbs, all reproach words) instead of subject-matter clusters. |
+| `content_pos_filter=True` (+ `content_pos`) | Same symptom, but in the displayed word list — keep only the parts of speech you name (e.g. `["nouns", "adjectives"]`). |
 | `contextual_anchor_embedding` | Two semantically unrelated anchors merge into one topic because a short polysemous phrase (e.g. a character's nickname) embeds toward its generic dictionary sense instead of how it's actually used in your corpus. |
 | `discard_hub_clusters` | One topic is a generic catch-all of leftover words ("thing", "way", "good", "course"...) with no clear subject — common on literary/narrative prose. |
 
@@ -342,82 +350,60 @@ fewer anchors than `"truncate"`. The differences in NMI and purity are small
 for a single run, so compare on your own corpus. With 3 per chunk the anchor
 pool shrinks enough to cost NMI.
 
-### 5.4 Restricting to grammatical classes (`keybert_candidate_pos_filter`, `content_pos_filter`)
+### 5.4 Restricting to grammatical classes (`keyphrase_pos_filter`, `content_pos_filter`)
 
-On some corpora — especially literary/narrative prose — the default broad
-POS set lets a cluster form around a *grammatical register* instead of a
-*subject*: e.g. a topic that's just "all speech-act verbs" or "all reproach
-words," tight and low-overlap but not about anything. Two independent knobs
-target this, at the two different points a word can enter a topic:
+Every part-of-speech filter in KATM follows one pattern: a **True/False switch**
+and a separate **list of the parts of speech to keep**.
+
+| Filters | Switch | Parts of speech to keep (default) |
+|---|---|---|
+| anchors (candidate keyphrases) | `keyphrase_pos_filter` | `keyphrase_pos` (`["nouns", "proper_nouns"]`) |
+| topic words | `content_pos_filter` | `content_pos` (`["nouns", "adjectives", "verbs"]`) |
+
+`*_pos` takes spaCy universal POS tags (`NOUN`, `PROPN`, `VERB`, `AUX`, `ADJ`, `ADV`,
+`NUM`, `PRON`, `DET`, `ADP`, `CCONJ`, `SCONJ`, `PART`, `INTJ`, `SYM`, `X`) in any case, or
+plain aliases (`"nouns"`, `"proper_nouns"`, `"verbs"`, `"adjectives"`, `"adverbs"`, …), as a
+string or a list: `"nouns"`, `["nouns", "adjectives"]`, `"NOUN,VERB"`. spaCy maps the
+English, German and French tagsets onto the same universal tags, so one specification
+works for all three; `language="english" | "german" | "french"` (or `en`/`de`/`fr`) picks
+the pipeline (`en_core_web_sm`, `de_core_news_sm`, `fr_core_news_sm` — install with
+`python -m spacy download <model>`). The switch must be a real `True`/`False`; the old
+`content_pos_filter="paper_restricted"` string is no longer accepted.
+
+On some corpora — especially literary/narrative prose — the default broad POS set lets a
+cluster form around a *grammatical register* instead of a *subject*: a topic that's just "all
+speech-act verbs" or "all reproach words". The two filters target the two points where a
+word can enter a topic:
 
 ```python
 model = KATM(
     n_topics=5,
-    kp_algorithm="keybert",
-    keybert_candidate_pos_filter=True,   # restrict KeyBERT's own candidates
+    language="german",
+    keyphrase_pos_filter=True, keyphrase_pos="nouns",            # anchors: nouns only
     content_words_method="spacy",
-    content_pos_filter="paper_restricted",  # restrict the displayed word list
+    content_pos_filter=True, content_pos=["nouns", "adjectives"], # shown words: nouns and adjectives
 )
 model.fit(documents)
 ```
 
-- `keybert_candidate_pos_filter=True` restricts KeyBERT's own candidate
-  generation to right-headed noun phrases (last token NOUN/PROPN) — e.g.
-  "captain" and "aeroplane" pass, "quickly escaped" doesn't. This matters
-  because filtering only the *displayed* word list afterward still leaves
-  the anchor pool (and therefore the GMM cluster centroids themselves) full
-  of non-noun-final candidates. Works for any `keyphrase_scope`
-  (`per_document` and `global` both honor it).
-- `content_pos_filter="paper_restricted"` (only with
-  `content_words_method="spacy"`) restricts the topic word list itself to
-  nouns, adjectives, and finite lexical verbs — the restriction from
-  Uglanova & Gius 2020, developed for German literary prose but with a
-  hand-mapped English/French equivalent. `None` (default) keeps the
-  broader {NOUN, VERB, ADJ, ADV, PROPN} set.
+- `keyphrase_pos_filter=True` keeps a candidate n-gram only if its **head (last token)** has a
+  part of speech in `keyphrase_pos` and it contains no stop-word, punctuation or non-alphabetic
+  token — "captain" and "aeroplane" pass `keyphrase_pos="nouns"`, "quickly escaped" doesn't.
+  This matters because filtering only the *displayed* words leaves the anchor pool, and
+  therefore the cluster centroids, full of non-noun candidates. It applies identically to every
+  `keyphrase_scope` (`per_document`, `global`, `flake`) and to `streaming=True` with the
+  `keybert` algorithm (not with FLaKE streaming, which raises `NotImplementedError`). French
+  puts adjectives after the noun, so for French bigrams use `["nouns", "adjectives"]`.
+- `content_pos_filter=True` keeps only topic words whose part of speech is in `content_pos`.
+  It needs a POS-based `content_words_method` (`"spacy"`, `"sampled_pos"`, `"type_pos"`,
+  `"type_pos_templates"`); with `"tfidf"` there are no POS tags, so it warns and is ignored.
+  With the switch off, the POS methods keep their own default `{NOUN, VERB, ADJ, ADV, PROPN}`.
+- Other filters keep their own parameters: `proper_noun_filter` (True/False/"auto") removes
+  names, `exclude_words` removes listed words, `exclude_abstract_suffixes` (German only, needs
+  `keyphrase_pos_filter=True`) drops abstract -ung/-heit/-keit… heads, and, for FLaKE,
+  `flake_kwargs={"exclude_names": True}` (off by default) drops name-like candidates.
 
-These two are independent — use either alone or together depending on
-whether the register-clustering problem shows up in the anchors, the
-displayed words, or both.
-
-### 5.8 Clustering method, content-word extraction, and large corpora
-
-All of these default to the previous behaviour; each is opt-in.
-
-**Clustering algorithm (`clustering_method`).** `"gmm"` (default) is the
-original `GMMTopicClusterer`. Alternatives, implemented in
-`katm.AltTopicClusterer`: `"spherical_kmeans"` (k-means on L2-normalised
-anchors, i.e. cosine geometry, 10 inits), `"gmm_ninit"`, `"gmm_hub"`
-(GMM with hub discarding), `"overcluster_merge"` and `"agglomerative"`. Pass
-extra arguments via `clustering_kwargs={"n_init": 10, "random_state": 42}`.
-For anything but `"gmm"`, `soft_threshold`, `gmm_covariance_type` and
-`discard_hub_clusters` are not used and `model.gmm_` is `None`.
-
-```python
-model = KATM(n_topics=10, clustering_method="spherical_kmeans")
-```
-
-**Content-word extraction (`content_words_method`).** Besides `"tfidf"`
-(default) and `"spacy"`, there are three fast POS-filtered methods that avoid
-tagging the whole corpus: `"sampled_pos"` (tags a few sampled occurrence
-windows per word; closest to `"spacy"`), `"type_pos"` (tags each unique word
-once, out of context; fastest, least accurate) and `"type_pos_templates"`
-(tags each word in 4 neutral frames). All honour `content_pos_filter`.
-
-**Other options.**
-
-| Parameter | Effect |
-|---|---|
-| `n_topics="auto"` | Select k during `fit()` (see 5.5) |
-| `dim_reduction="pca"`, `dim_reduction_n_components` | PCA on anchors before clustering. Experimental; lowered coherence on every config tested |
-| `gsc_*` (`gsc_candidate_ranking`, `gsc_candidate_pool`, `gsc_chunk_size`, `gsc_ngram_range`, `gsc_dedup`, `gsc_method`, `gsc_batch_size`) | Tuning for `kp_algorithm="gsc"` (also on `KeyphraseExtractor`) |
-| `streaming=True`, `stream_batch_size`, `stream_candidate_vocab`, `stream_progress_every` | Process the corpus as a stream; `fit()` accepts a list or a zero-argument callable returning an iterator of texts. Not supported with `keyphrase_scope="global"` or `contextual_anchor_embedding` |
-
-Note: `gmm_covariance_type` still defaults to `"full"` in this library.
-`n_topics="auto"` scans use `"diag"` (`n_topics_covariance_type`); try
-`gmm_covariance_type="diag"` too when the embedding dimension is large
-relative to the anchor pool.
-
----
+The two POS filters are independent — use either alone or both.
 
 ### 5.5 Choosing `n_topics` with `select_n_topics`
 
@@ -515,7 +501,7 @@ is generic residue, not a topic) is validated, but the net effect on
 overall topic quality hasn't been independently confirmed beyond the two
 novels it was diagnosed on. Particularly worth trying on literary/
 narrative prose, where this failure mode was found — combine with 5.4's
-`content_pos_filter="paper_restricted"` if you're seeing both a generic
+`content_pos_filter=True` if you're seeing both a generic
 catch-all topic and grammatical-register clustering.
 
 ### 5.9 Corpora dominated by names (`proper_noun_filter`)
@@ -797,7 +783,8 @@ model = KATM(
     language="german",
     kp_algorithm="rake",              # or "yake"/"tfidf" - "keybert" also honors language
     content_words_method="spacy",     # required for content_pos_filter, see 5.4
-    content_pos_filter="paper_restricted",  # recommended for literary/narrative prose
+    content_pos_filter=True,          # recommended for literary/narrative prose
+    content_pos=["nouns", "adjectives"],
 )
 model.fit(german_documents)
 ```

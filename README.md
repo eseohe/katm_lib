@@ -21,11 +21,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-`keyphrase_scope="flake"` and the streaming content-word extractors additionally need the `flake` library (FLaKE keyphrase extraction, a separate package) (a clear `ImportError` is raised if it is missing):
-
-```bash
-pip install -e /path/to/flake
-```
+FLaKE keyphrase extraction is built in (`katm.flake`); nothing extra to install. Optional extras: `pip install -e ".[static]"` (Model2Vec static embeddings), `".[faiss]"` (dense/hybrid relevance backends), `".[parquet]"` (`katm.flake.iter_parquet_texts`).
 
 ---
 
@@ -161,7 +157,7 @@ With `kp_algorithm="keybert"`, `keyphrase_scope` controls how the anchor pool is
 
 - `"per_document"` (default): KeyBERT runs once per document; candidates are pooled and filtered by document frequency.
 - `"global"`: one pass builds and ranks a single shared candidate vocabulary for the whole corpus. Typically 2.5–3.5× faster on medium and large corpora, since each unique candidate is embedded once.
-- `"flake"`: the anchor pool is FLaKE's corpus-level selection (facility location over a document × phrase relevance graph). Phrases rank high in the documents they represent and together cover the corpus, with no separate frequency filter or semantic dedup, and FLaKE's phrase embeddings are reused as anchor embeddings. In the testbed experiments it gave about a 3× speed-up over per-document KeyBERT with equal NMI/Purity/F1. Needs the `flake` library.
+- `"flake"`: the anchor pool is FLaKE's corpus-level selection (facility location over a document × phrase relevance graph). Phrases rank high in the documents they represent and together cover the corpus, with no separate frequency filter or semantic dedup, and FLaKE's phrase embeddings are reused as anchor embeddings. In the testbed experiments it gave about a 3× speed-up over per-document KeyBERT with equal NMI/Purity/F1. Built in (`katm.flake`), see below.
 
 ```python
 model = KATM(n_topics=5, kp_algorithm="keybert", keyphrase_scope="global", n_keyphrases_total=500)
@@ -171,6 +167,33 @@ model = KATM(n_topics=10, keyphrase_scope="flake", n_keyphrases_total=1000,
              clustering_method="spherical_kmeans", word_scoring="posterior",
              flake_kwargs={"min_df": 5, "max_df": 0.3})
 ```
+
+#### Embedding model for FLaKE: full or static
+
+`embedding_model` accepts either kind; FLaKE only needs `encode()`:
+
+```python
+# full sentence-transformers model (default; contextual, GPU/MPS helps)
+KATM(n_topics=10, keyphrase_scope="flake", embedding_model="all-MiniLM-L6-v2")
+
+# static Model2Vec model: a lookup table, no transformer pass, CPU-fast (pip install model2vec)
+KATM(n_topics=10, keyphrase_scope="flake", embedding_model="model2vec:minishlab/potion-base-8M")
+KATM(n_topics=10, keyphrase_scope="flake", embedding_model="model2vec:minishlab/potion-multilingual-128M")
+KATM(n_topics=10, keyphrase_scope="flake", embedding_model="model2vec:/path/to/my_distilled_model")  # model2vec.distill output
+```
+
+A static model works only with `keyphrase_scope="flake"` (per-document and global scopes need a sentence-transformers tokenizer / KeyBERT, and raise a `ValueError`) and not with `chunking="tokenizer"`. FLaKE's default `doc_encoder="composed"` already avoids a corpus-wide transformer pass, so a static model mostly speeds up the phrase-embedding step; `flake_kwargs={"doc_encoder": "transformer"}` with a static model gives a cheap dense chunk encoder (in the d-prose German experiments, distilled-static chunk vectors were quicker than full-transformer chunk vectors but gave noticeably more junk topics than distiluse or gbert chunks, so check topics on your corpus). Static sentence-transformers checkpoints such as `sentence-transformers/static-similarity-mrl-multilingual-v1` load as ordinary models (no prefix).
+
+#### Using FLaKE on its own
+
+```python
+from katm.flake import FLaKE
+m = FLaKE(preset="default", n_keyphrases=200, min_df=5, max_df=0.3,
+          embedder="model2vec:minishlab/potion-base-8M").fit(documents)   # or embedder="all-MiniLM-L6-v2", or any object with encode()
+m.keyphrases_, m.keyphrase_embeddings_, m.coverage_
+```
+
+Presets, streaming/partitioned fits and every option are documented in `src/katm/flake/` (`FLaKEConfig`, `available_presets()`); the non-English candidate tokenizer is unicode-aware (German umlauts, French accents).
 
 There's no universally better setting; compare on your own corpus. See `USAGE_GUIDE.md` §5.3 for the full parameter set.
 
@@ -191,6 +214,22 @@ model = KATM(n_topics=10, proper_noun_filter=True,
 `proper_noun_method` is `"capitalization"` (default heuristic), `"spacy"` (PROPN tag) or `"ner"` (choose entity labels such as `PERSON`, `GPE`, `ORG`).
 
 See `USAGE_GUIDE.md` §5.9.
+
+---
+
+## Corpora full of non-words
+
+Scanned books, forum text and folk-tale collections contain dialect spellings (`dat`, `wuz`), foreign function words (`und`, `der`), archaic forms (`thou`, `hath`), OCR debris and one-document coinages. They become anchors and topic words ("dat dey den"). `nonword_filter=True` removes them from the documents before extraction:
+
+```python
+model = KATM(n_topics=50, nonword_filter=True)
+
+# keep domain words the dictionary lacks, and drop some more
+model = KATM(n_topics=50, nonword_filter=True, nonword_min_docs=3,
+             nonword_keep=["wifi"], nonword_drop=["etc"])
+```
+
+A token is kept only if it (or its lemma / a regular inflection) is in the language's word list (WordNet + system word lists + stop words), occurs in at least `nonword_min_docs` documents (default 2), and is not archaic or a foreign stop word. Removed tokens become commas, so phrases cannot span the gap. English is built in (needs NLTK's `wordnet` and `stopwords` data); for another language pass its word list as `nonword_lexicon`. It runs after `proper_noun_filter`, and `nonword_report_` records what was removed. It does not remove names that are also dictionary words (`bill`, `mark`); combine it with `proper_noun_filter` for those.
 
 ---
 

@@ -14,10 +14,20 @@ class SentenceEmbedder:
         """Initialize SentenceEmbedder.
 
         Args:
-            model_name: Name of the sentence-transformer model.
+            model_name: Name of the sentence-transformer model, or
+                ``"model2vec:<name-or-dir>"`` for a static (Model2Vec) model.
             device: Device to use ('cuda', 'cpu', or None for auto-detect).
         """
         self.model_name = model_name
+
+        # Static (Model2Vec) embeddings: "model2vec:minishlab/potion-base-8M" or
+        # "static:/path/to/distilled_dir". No transformer, no torch device.
+        from .flake.common import StaticEmbedder, is_static_spec
+        self.is_static = is_static_spec(model_name)
+        if self.is_static:
+            self._static = StaticEmbedder(model_name.split(":", 1)[1])
+            self.device, self._model = "cpu", None
+            return
 
         # Auto-detect device if not specified
         if device is None:
@@ -38,6 +48,8 @@ class SentenceEmbedder:
         """
         if not texts:
             return np.array([])
+        if self.is_static:
+            return self._static.encode(texts, batch_size=batch_size)
 
         # Encode returns a numpy array directly
         embeddings = self._model.encode(
